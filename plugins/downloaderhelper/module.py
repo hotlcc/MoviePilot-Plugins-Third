@@ -33,6 +33,7 @@ class TaskResult:
         self.__seeding: int = 0
         self.__tagging: int = 0
         self.__delete: int = 0
+        self.__missing_files_skipped: int = 0
 
     def get_name(self) -> str:
         return self.__name
@@ -71,6 +72,13 @@ class TaskResult:
 
     def get_delete(self):
         return self.__delete
+
+    def set_missing_files_skipped(self, count: int):
+        self.__missing_files_skipped = count
+        return self
+
+    def get_missing_files_skipped(self) -> int:
+        return self.__missing_files_skipped
 
 
 class TaskContext:
