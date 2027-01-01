@@ -84,6 +84,7 @@ class DownloaderHelper(_PluginBase):
         ],
         'dashboard_speed_widget_target_downloaders': ['default'],
         'event_delete_torrent_strategy': EventDeleteTorrentStrategy.DELAYED.name,
+        'missing_files_delete_limit': 0,
     }
     # 插件用户配置
     __config: Dict[str, Any] = {}
@@ -474,6 +475,21 @@ class DownloaderHelper(_PluginBase):
                             'label': '事件删种策略',
                             'items': event_delete_torrent_strategy_options,
                             'hint': f'事件触发删种时以何种策略删种，缺省时为【延迟删种】。{event_delete_torrent_strategy_hint}'
+                        }
+                    }]
+                }, {
+                    'component': 'VCol',
+                    'props': {
+                        'cols': 12,
+                        'xxl': 4, 'xl': 4, 'lg': 4, 'md': 4, 'sm': 6, 'xs': 12
+                    },
+                    'content': [{
+                        'component': 'VTextField',
+                        'props': {
+                            'model': 'missing_files_delete_limit',
+                            'label': '丢失文件删种上限',
+                            'type': 'number',
+                            'hint': '单次任务中因【丢失文件】待删除的种子数超过此阈值时，跳过丢失文件删种并发送告警通知（防止硬盘掉盘误删）；为0或留空时不限制。'
                         }
                     }]
                 }]
@@ -1619,12 +1635,29 @@ class DownloaderHelper(_PluginBase):
         return torrent_data_file_name == torrent_info.get("title") \
                and torrent_size == torrent_info.get("size")
 
+    def __get_missing_files_delete_limit(self) -> int:
+        """
+        获取丢失文件删种上限（<=0 或无效值表示不限制）
+        """
+        raw = self.__get_config_item('missing_files_delete_limit')
+        if raw is None or raw == '':
+            return 0
+        try:
+            limit = int(raw)
+            return limit if limit > 0 else 0
+        except (TypeError, ValueError):
+            return 0
+
     def __send_notify(self, context: TaskContext):
         """
         发送通知
         :param context: 任务执行上下文
         """
-        if not context or not self.__get_config_item('enable_notify'):
+        if not context:
+            return
+        results = context.get_results() or []
+        has_missing_files_alert = any(r and r.get_missing_files_skipped() > 0 for r in results)
+        if not self.__get_config_item('enable_notify') and not has_missing_files_alert:
             return
         text = self.__build_notify_message(context=context)
         if not text:
@@ -1648,7 +1681,8 @@ class DownloaderHelper(_PluginBase):
             seeding = result.get_seeding()
             tagging = result.get_tagging()
             delete = result.get_delete()
-            if result.is_success() and not seeding and not tagging and not delete:
+            missing_files_skipped = result.get_missing_files_skipped()
+            if result.is_success() and not seeding and not tagging and not delete and not missing_files_skipped:
                 continue
             text += f'【任务：{result.get_name()}】\n'
             if result.is_success():
@@ -1659,6 +1693,8 @@ class DownloaderHelper(_PluginBase):
                     text += f'打标数：{tagging}\n'
                 if delete:
                     text += f'删种数：{delete}\n'
+                if missing_files_skipped:
+                    text += f'丢失文件保护：检测到 {missing_files_skipped} 个种子文件丢失，超过删种上限已跳过删种（请检查存储/硬盘状态）\n'
             else:
                 text += '执行失败\n'
             text += '\n————————————\n'
@@ -1837,7 +1873,7 @@ class DownloaderHelper(_PluginBase):
             # 自动删种
             if enable_delete:
                 result.set_delete(self.__delete_batch_for_qbittorrent(qbittorrent=qbittorrent, torrents=torrents,
-                                                                      context=context))
+                                                                      context=context, result=result))
                 if self.__exit_event.is_set():
                     logger.warn(f'插件服务正在退出，任务终止[{downloader_name}]')
                     return context
@@ -2046,7 +2082,7 @@ class DownloaderHelper(_PluginBase):
         return torrent.get("availability") == -1
 
     def __delete_batch_for_qbittorrent(self, qbittorrent: Qbittorrent, torrents: List[TorrentDictionary],
-                                       context: TaskContext) -> int:
+                                       context: TaskContext, result: TaskResult = None) -> int:
         """
         qb批量自动删种
         :return: 删种数
@@ -2055,6 +2091,25 @@ class DownloaderHelper(_PluginBase):
         count = 0
         if not torrents:
             return count
+        skip_missing_files = False
+        missing_limit = self.__get_missing_files_delete_limit()
+        if missing_limit > 0:
+            missing_count = 0
+            for torrent in torrents:
+                if not torrent:
+                    continue
+                if self.__exists_exclude_tag(self.__split_tags(torrent.get('tags'))):
+                    continue
+                need_delete, reason, _ = self.__check_need_delete_for_qbittorrent(torrent=torrent, context=context)
+                if need_delete and reason == "丢失文件":
+                    missing_count += 1
+            if missing_count > missing_limit:
+                skip_missing_files = True
+                logger.warn(
+                    f'[QB]检测到 {missing_count} 个丢失文件种子，超过删种上限 {missing_limit}，跳过本次丢失文件删种'
+                )
+                if result:
+                    result.set_missing_files_skipped(missing_count)
         # 要从列表中移除的种子
         torrents_delete = []
         for torrent in torrents:
@@ -2062,7 +2117,7 @@ class DownloaderHelper(_PluginBase):
                 logger.warn('插件服务正在退出，子任务终止')
                 return count
             if (self.__delete_single_for_qbittorrent(qbittorrent=qbittorrent, torrent=torrent,
-                                                     context=context)):
+                                                     context=context, skip_missing_files=skip_missing_files)):
                 count += 1
                 torrents_delete.append(torrent)
         if torrents_delete:
@@ -2072,7 +2127,7 @@ class DownloaderHelper(_PluginBase):
         return count
 
     def __delete_single_for_qbittorrent(self, qbittorrent: Qbittorrent, torrent: TorrentDictionary,
-                                        context: TaskContext) -> bool:
+                                        context: TaskContext, skip_missing_files: bool = False) -> bool:
         """
         qb单个自动删种
         :return: 是否执行
@@ -2087,6 +2142,8 @@ class DownloaderHelper(_PluginBase):
             return False
         need_delete, reason, delete_file = self.__check_need_delete_for_qbittorrent(torrent=torrent, context=context)
         if not need_delete:
+            return False
+        if skip_missing_files and reason == "丢失文件":
             return False
         qbittorrent.delete_torrents(delete_file=delete_file, ids=hash_str)
         # 日志
@@ -2172,7 +2229,7 @@ class DownloaderHelper(_PluginBase):
             # 自动删种
             if enable_delete:
                 result.set_delete(self.__delete_batch_for_transmission(transmission=transmission, torrents=torrents,
-                                                                       context=context))
+                                                                       context=context, result=result))
                 if self.__exit_event.is_set():
                     logger.warn(f'插件服务正在退出，任务终止[{downloader_name}]')
                     return context
@@ -2375,7 +2432,7 @@ class DownloaderHelper(_PluginBase):
         return torrent.get(TorrentField.SELECT_SIZE.tr) >= torrent.get(TorrentField.TOTAL_SIZE.tr)
 
     def __delete_batch_for_transmission(self, transmission: Transmission, torrents: List[Torrent],
-                                        context: TaskContext) -> int:
+                                        context: TaskContext, result: TaskResult = None) -> int:
         """
         tr批量自动删种
         :return: 删种数
@@ -2384,6 +2441,25 @@ class DownloaderHelper(_PluginBase):
         count = 0
         if not torrents:
             return count
+        skip_missing_files = False
+        missing_limit = self.__get_missing_files_delete_limit()
+        if missing_limit > 0:
+            missing_count = 0
+            for torrent in torrents:
+                if not torrent:
+                    continue
+                if self.__exists_exclude_tag(torrent.get('labels')):
+                    continue
+                need_delete, reason, _ = self.__check_need_delete_for_transmission(torrent=torrent, context=context)
+                if need_delete and reason == "丢失文件":
+                    missing_count += 1
+            if missing_count > missing_limit:
+                skip_missing_files = True
+                logger.warn(
+                    f'[TR]检测到 {missing_count} 个丢失文件种子，超过删种上限 {missing_limit}，跳过本次丢失文件删种'
+                )
+                if result:
+                    result.set_missing_files_skipped(missing_count)
         # 要从列表中移除的种子
         torrents_delete = []
         for torrent in torrents:
@@ -2391,7 +2467,7 @@ class DownloaderHelper(_PluginBase):
                 logger.warn('插件服务正在退出，子任务终止')
                 return count
             if (self.__delete_single_for_transmission(transmission=transmission, torrent=torrent,
-                                                      context=context)):
+                                                      context=context, skip_missing_files=skip_missing_files)):
                 count += 1
                 torrents_delete.append(torrent)
         if torrents_delete:
@@ -2401,7 +2477,7 @@ class DownloaderHelper(_PluginBase):
         return count
 
     def __delete_single_for_transmission(self, transmission: Transmission, torrent: Torrent,
-                                         context: TaskContext) -> bool:
+                                         context: TaskContext, skip_missing_files: bool = False) -> bool:
         """
         tr单个自动删种
         :return: 是否执行
@@ -2416,6 +2492,8 @@ class DownloaderHelper(_PluginBase):
             return False
         need_delete, reason, delete_file = self.__check_need_delete_for_transmission(torrent=torrent, context=context)
         if not need_delete:
+            return False
+        if skip_missing_files and reason == "丢失文件":
             return False
         transmission.delete_torrents(delete_file=delete_file, ids=hash_str)
         # 日志
